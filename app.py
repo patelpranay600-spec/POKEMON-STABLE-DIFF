@@ -1,4 +1,7 @@
+import spaces  # MUST be the very first import on ZeroGPU!
+import os
 import random
+import requests
 import torch
 import gradio as gr
 from PIL import Image
@@ -6,28 +9,12 @@ from diffusers import AutoencoderKL
 from transformers import CLIPTokenizer, CLIPTextModel
 from train_unet_v2 import MiniUNetV2
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
-DTYPE = torch.bfloat16 if DEVICE == "cuda" else torch.float32
+DTYPE = torch.bfloat16
 VAE_SCALE = 0.18215
-import os
-import requests
-import torch
-
 CHECKPOINT_PATH = "mini_sd_pokemon_v2_ema.pt"
+
+# Paste your direct GitHub Release asset URL here
 RELEASE_URL = "https://github.com/patelpranay600-spec/POKEMON-STABLE-DIFF/releases/download/v-2.0/mini_sd_pokemon_v2_ema.pt"
-
-def ensure_checkpoint():
-    if not os.path.exists(CHECKPOINT_PATH):
-        print(f"Downloading {CHECKPOINT_PATH} from GitHub Release...")
-        with requests.get(RELEASE_URL, stream=True, allow_redirects=True, timeout=120) as r:
-            r.raise_for_status()
-            with open(CHECKPOINT_PATH, "wb") as f:
-                for chunk in r.iter_content(chunk_size=8192):
-                    if chunk:
-                        f.write(chunk)
-        print("Download complete.")
-
-ensure_checkpoint()
 
 BEST_PROMPTS = [
     "a drawing of a green pokemon with red eyes",
@@ -127,21 +114,43 @@ BEST_PROMPTS = [
     "a yellow and white pokemon pokemon character",
 ]
 
-# --- Load Models Once at Startup ---
-print(f"Loading Mini-SD Pokémon V2 on {DEVICE}...")
-unet = MiniUNetV2().to(DEVICE, dtype=DTYPE).eval()
-unet.load_state_dict(torch.load(CHECKPOINT_PATH, map_location=DEVICE))
 
-vae = AutoencoderKL.from_pretrained("stabilityai/sd-vae-ft-mse", torch_dtype=DTYPE).to(DEVICE).eval()
+def ensure_checkpoint():
+    if not os.path.exists(CHECKPOINT_PATH):
+        print(f"Downloading {CHECKPOINT_PATH} from GitHub Release...")
+        with requests.get(RELEASE_URL, stream=True, allow_redirects=True, timeout=120) as r:
+            r.raise_for_status()
+            with open(CHECKPOINT_PATH, "wb") as f:
+                for chunk in r.iter_content(chunk_size=8192):
+                    if chunk:
+                        f.write(chunk)
+        print("Download complete.")
+
+
+# --- Load Models on CPU at Startup (ZeroGPU Requirement) ---
+ensure_checkpoint()
+print("Loading Mini-SD Pokémon V2 on CPU...")
+
+unet = MiniUNetV2().to("cpu", dtype=DTYPE).eval()
+unet.load_state_dict(torch.load(CHECKPOINT_PATH, map_location="cpu"))
+
+vae = AutoencoderKL.from_pretrained("stabilityai/sd-vae-ft-mse", torch_dtype=DTYPE).eval()
 tokenizer = CLIPTokenizer.from_pretrained("openai/clip-vit-base-patch32")
-text_encoder = CLIPTextModel.from_pretrained("openai/clip-vit-base-patch32", torch_dtype=DTYPE).to(DEVICE).eval()
+text_encoder = CLIPTextModel.from_pretrained("openai/clip-vit-base-patch32", torch_dtype=DTYPE).eval()
 
-betas = torch.linspace(0.00085**0.5, 0.012**0.5, 1000, device=DEVICE) ** 2
+betas = torch.linspace(0.00085**0.5, 0.012**0.5, 1000) ** 2
 alpha_bar = torch.cumprod(1.0 - betas, dim=0)
 
 
+@spaces.GPU(duration=30)
 @torch.no_grad()
 def generate_pokemon(prompt, num_images, cfg_scale, ddim_steps, seed, randomize_seed):
+    device = "cuda"
+    unet.to(device)
+    vae.to(device)
+    text_encoder.to(device)
+    ab = alpha_bar.to(device)
+
     if not prompt or not prompt.strip():
         prompt = random.choice(BEST_PROMPTS)
 
@@ -150,6 +159,9 @@ def generate_pokemon(prompt, num_images, cfg_scale, ddim_steps, seed, randomize_
     else:
         seed = int(seed)
 
+    num_images = int(num_images)
+    ddim_steps = int(ddim_steps)
+
     # Encode prompt
     tokens = tokenizer(
         [prompt] * num_images,
@@ -157,34 +169,28 @@ def generate_pokemon(prompt, num_images, cfg_scale, ddim_steps, seed, randomize_
         max_length=77,
         truncation=True,
         return_tensors="pt",
-    ).to(DEVICE)
+    ).to(device)
     cond = text_encoder(**tokens).last_hidden_state
     uncond = torch.zeros_like(cond)
 
-    times = torch.linspace(999, 0, int(ddim_steps), dtype=torch.long, device=DEVICE)
-    gen = torch.Generator(device=DEVICE).manual_seed(seed)
-    x = torch.randn(num_images, 4, 32, 32, device=DEVICE, dtype=DTYPE, generator=gen)
+    times = torch.linspace(999, 0, ddim_steps, dtype=torch.long, device=device)
+    gen = torch.Generator(device=device).manual_seed(seed)
+    x = torch.randn(num_images, 4, 32, 32, device=device, dtype=DTYPE, generator=gen)
 
-    autocast_ctx = (
-        torch.amp.autocast("cuda", dtype=torch.bfloat16)
-        if DEVICE == "cuda"
-        else torch.no_grad()
-    )
-
-    with autocast_ctx:
-        for i in range(int(ddim_steps)):
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        for i in range(ddim_steps):
             t = times[i].repeat(num_images)
-            t_prev = times[i + 1] if i + 1 < int(ddim_steps) else torch.tensor(-1, device=DEVICE)
+            t_prev = times[i + 1] if i + 1 < ddim_steps else torch.tensor(-1, device=device)
 
             eps_cond = unet(x, t, cond)
             eps_uncond = unet(x, t, uncond)
             eps = eps_uncond + cfg_scale * (eps_cond - eps_uncond)
 
-            a_t = alpha_bar[t[0]].to(DTYPE)
+            a_t = ab[t[0]].to(DTYPE)
             a_prev = (
-                alpha_bar[t_prev].to(DTYPE)
+                ab[t_prev].to(DTYPE)
                 if t_prev >= 0
-                else torch.tensor(1.0, device=DEVICE, dtype=DTYPE)
+                else torch.tensor(1.0, device=device, dtype=DTYPE)
             )
 
             x0_pred = (x - (1 - a_t).sqrt() * eps) / a_t.sqrt()
@@ -246,7 +252,6 @@ with gr.Blocks(title="Mini-SD Pokémon Generator", theme=gr.themes.Soft()) as de
                 object_fit="contain",
             )
 
-    # Wire up interactions
     preset_dropdown.change(fn=lambda p: p, inputs=preset_dropdown, outputs=prompt_box)
     surprise_btn.click(
         fn=lambda: random.choice(BEST_PROMPTS),
@@ -260,4 +265,4 @@ with gr.Blocks(title="Mini-SD Pokémon Generator", theme=gr.themes.Soft()) as de
     )
 
 if __name__ == "__main__":
-    demo.launch(inbrowser=True)
+    demo.launch()
