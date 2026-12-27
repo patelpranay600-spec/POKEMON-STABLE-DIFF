@@ -9,7 +9,25 @@ from train_unet_v2 import MiniUNetV2
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 DTYPE = torch.bfloat16 if DEVICE == "cuda" else torch.float32
 VAE_SCALE = 0.18215
+import os
+import requests
+import torch
+
 CHECKPOINT_PATH = "mini_sd_pokemon_v2_ema.pt"
+RELEASE_URL = "https://github.com/patelpranay600-spec/POKEMON-STABLE-DIFF/releases/download/v-2.0/mini_sd_pokemon_v2_ema.pt"
+
+def ensure_checkpoint():
+    if not os.path.exists(CHECKPOINT_PATH):
+        print(f"Downloading {CHECKPOINT_PATH} from GitHub Release...")
+        with requests.get(RELEASE_URL, stream=True, allow_redirects=True, timeout=120) as r:
+            r.raise_for_status()
+            with open(CHECKPOINT_PATH, "wb") as f:
+                for chunk in r.iter_content(chunk_size=8192):
+                    if chunk:
+                        f.write(chunk)
+        print("Download complete.")
+
+ensure_checkpoint()
 
 BEST_PROMPTS = [
     "a drawing of a green pokemon with red eyes",
