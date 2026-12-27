@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+pokemon_cache.pt
+*.pt
+samples/
+.env
