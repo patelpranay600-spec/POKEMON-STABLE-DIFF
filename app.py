@@ -265,4 +265,8 @@ with gr.Blocks(title="Mini-SD Pokémon Generator", theme=gr.themes.Soft()) as de
     )
 
 if __name__ == "__main__":
+<<<<<<< HEAD
     demo.launch()
+=======
+    demo.launch()
+>>>>>>> a63c554 (add images)
